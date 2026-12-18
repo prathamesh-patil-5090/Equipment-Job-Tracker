@@ -1,0 +1,629 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { INITIAL_ALERTS, INITIAL_JOBS, INITIAL_RULES } from "@/data/seed";
+import { createEntryId, getNextJobId } from "@/lib/format";
+import {
+  ActivityEntry,
+  AlertLogEntry,
+  Job,
+  JobStage,
+  JobStatus,
+  NotificationRule,
+  STAGE_RECIPIENTS,
+  TabId,
+  ToastMessage,
+} from "@/types/jobs";
+import { AlertsRulesTab } from "./AlertsRulesTab";
+import { Header } from "./Header";
+import { JobDetailDrawer } from "./JobDetailDrawer";
+import { LiveBoardTab } from "./LiveBoardTab";
+import { NewJobModal, NewJobPayload } from "./NewJobModal";
+import { OverviewTab } from "./OverviewTab";
+import { ShopFloorTab } from "./ShopFloorTab";
+import { Sidebar } from "./Sidebar";
+import { ToastContainer } from "./ToastContainer";
+
+export function JobTrackerApp() {
+  const [jobs, setJobs] = useState<Job[]>(INITIAL_JOBS);
+  const [rules, setRules] = useState<NotificationRule[]>(INITIAL_RULES);
+  const [alerts, setAlerts] = useState<AlertLogEntry[]>(INITIAL_ALERTS);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const [activeTab, setActiveTab] = useState<TabId>("overview");
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [stageFilter, setStageFilter] = useState<JobStage | "ALL">("ALL");
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [isNewJobOpen, setIsNewJobOpen] = useState(false);
+
+  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map()
+  );
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+    const t = timersRef.current.get(id);
+    if (t) {
+      clearTimeout(t);
+      timersRef.current.delete(id);
+    }
+  }, []);
+
+  const pushToast = useCallback(
+    (
+      title: string,
+      description?: string,
+      variant: ToastMessage["variant"] = "info"
+    ) => {
+      const id = createEntryId("toast");
+      setToasts((prev) => [...prev.slice(-3), { id, title, description, variant }]);
+      const timer = setTimeout(() => {
+        dismissToast(id);
+      }, 4500);
+      timersRef.current.set(id, timer);
+    },
+    [dismissToast]
+  );
+
+  const filteredJobs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return jobs.filter((job) => {
+      if (stageFilter !== "ALL" && job.stage !== stageFilter) return false;
+      if (q) {
+        const hay =
+          `${job.id} ${job.equipmentName} ${job.client} ${job.poNumber} ${job.supervisor} ${job.stage}`.toLowerCase();
+        return hay.includes(q);
+      }
+      return true;
+    });
+  }, [jobs, searchQuery, stageFilter]);
+
+  const selectedJob = useMemo(
+    () => jobs.find((j) => j.id === selectedJobId) ?? null,
+    [jobs, selectedJobId]
+  );
+
+  const nextJobId = useMemo(
+    () => getNextJobId(jobs.map((j) => j.id)),
+    [jobs]
+  );
+
+  const unacknowledgedCount = useMemo(
+    () => alerts.filter((a) => !a.acknowledged).length,
+    [alerts]
+  );
+  const activeJobCount = useMemo(
+    () => jobs.filter((j) => j.stage !== "Dispatched").length,
+    [jobs]
+  );
+  const delayedCount = useMemo(
+    () =>
+      jobs.filter(
+        (j) => j.stage !== "Dispatched" && j.status === "Delayed"
+      ).length,
+    [jobs]
+  );
+
+  const hasActiveGlobalFilter =
+    searchQuery.trim().length > 0 || stageFilter !== "ALL";
+
+  const clearGlobalFilters = useCallback(() => {
+    setSearchQuery("");
+    setStageFilter("ALL");
+  }, []);
+
+  const handleMoveJob = useCallback(
+    (jobId: string, nextStage: JobStage) => {
+      const target = jobs.find((j) => j.id === jobId);
+      if (!target || target.stage === nextStage) return;
+
+      const now = new Date().toISOString();
+      const recipient = STAGE_RECIPIENTS[nextStage];
+      const stageMsg = `Moved from ${target.stage} to ${nextStage}.`;
+
+      let matchedRuleId: string | undefined;
+      let ruleName = `Stage handoff — ${nextStage}`;
+      let shouldFireRuleAlert = true;
+      let severity: AlertLogEntry["severity"] = "info";
+
+      if (nextStage === "Testing & QA") {
+        const qaRule = rules.find((r) => r.id === "rule-qa-handoff");
+        matchedRuleId = qaRule?.id;
+        ruleName = qaRule?.name ?? ruleName;
+        shouldFireRuleAlert = qaRule ? qaRule.enabled : true;
+      } else if (nextStage === "Dispatched") {
+        const dispatchRule = rules.find((r) => r.id === "rule-dispatch-summary");
+        matchedRuleId = dispatchRule?.id;
+        ruleName = dispatchRule?.name ?? ruleName;
+        shouldFireRuleAlert = dispatchRule ? dispatchRule.enabled : true;
+      }
+
+      const alertMessage =
+        nextStage === "Dispatched"
+          ? `Moved to Dispatched — Dispatch summary sent to ${recipient}`
+          : `Moved to ${nextStage} — Alert sent to ${recipient}`;
+
+      const newActivities: ActivityEntry[] = [];
+      if (shouldFireRuleAlert) {
+        newActivities.push({
+          id: createEntryId("act"),
+          timestamp: now,
+          type: "alert",
+          message: `${alertMessage}.`,
+          actor: "Automation",
+          recipient,
+        });
+      }
+      newActivities.push({
+        id: createEntryId("act"),
+        timestamp: now,
+        type: "stage",
+        message: shouldFireRuleAlert
+          ? stageMsg
+          : `${stageMsg} (Automated alert rule currently paused.)`,
+        actor: target.supervisor,
+      });
+
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === jobId
+            ? {
+                ...j,
+                stage: nextStage,
+                status: nextStage === "Dispatched" ? "On Track" : j.status,
+                delayReason: nextStage === "Dispatched" ? "" : j.delayReason,
+                activityLog: [...newActivities, ...j.activityLog],
+              }
+            : j
+        )
+      );
+
+      if (shouldFireRuleAlert) {
+        if (matchedRuleId) {
+          setRules((prev) =>
+            prev.map((r) =>
+              r.id === matchedRuleId
+                ? { ...r, triggerCount: r.triggerCount + 1 }
+                : r
+            )
+          );
+        }
+        setAlerts((prev) => [
+          {
+            id: createEntryId("alrt"),
+            timestamp: now,
+            jobId: target.id,
+            equipmentName: target.equipmentName,
+            ruleId: matchedRuleId,
+            ruleName,
+            message: alertMessage,
+            recipient,
+            severity,
+            acknowledged: false,
+          },
+          ...prev,
+        ]);
+        pushToast(
+          alertMessage,
+          `${target.id} · ${target.equipmentName}`,
+          nextStage === "Dispatched" ? "success" : "info"
+        );
+      } else {
+        severity = "info";
+        pushToast(
+          `Moved to ${nextStage} (Rule paused)`,
+          `${target.id} updated without automated alert dispatch`,
+          "info"
+        );
+      }
+    },
+    [jobs, rules, pushToast]
+  );
+
+  const handleUpdateStatus = useCallback(
+    (jobId: string, status: JobStatus, delayReason: string) => {
+      const target = jobs.find((j) => j.id === jobId);
+      if (!target) return;
+
+      const now = new Date().toISOString();
+      const statusMsg =
+        status === "On Track"
+          ? `Status cleared to On Track from ${target.status}.`
+          : `Marked ${status}: ${delayReason}`;
+
+      const newActivities: ActivityEntry[] = [];
+      let alertEntry: AlertLogEntry | null = null;
+      let firedRuleId: string | undefined;
+
+      if (status === "Delayed") {
+        const delayRule = rules.find((r) => r.id === "rule-delay-24h");
+        if (!delayRule || delayRule.enabled) {
+          firedRuleId = delayRule?.id;
+          const recipient = delayRule?.recipient ?? "Operations Head";
+          newActivities.push({
+            id: createEntryId("act"),
+            timestamp: now,
+            type: "alert",
+            message: `Delayed status alert escalated to ${recipient}: ${delayReason}`,
+            actor: "Automation",
+            recipient,
+          });
+          alertEntry = {
+            id: createEntryId("alrt"),
+            timestamp: now,
+            jobId: target.id,
+            equipmentName: target.equipmentName,
+            ruleId: firedRuleId,
+            ruleName:
+              delayRule?.name ?? "Notify Plant Head if stage delayed > 24 hrs",
+            message: `Job marked Delayed in ${target.stage} — ${delayReason}`,
+            recipient,
+            severity: "critical",
+            acknowledged: false,
+          };
+        }
+      } else if (status === "At Risk") {
+        const riskRule = rules.find((r) => r.id === "rule-target-48h");
+        if (riskRule?.enabled) {
+          firedRuleId = riskRule.id;
+          newActivities.push({
+            id: createEntryId("act"),
+            timestamp: now,
+            type: "alert",
+            message: `Risk advisory sent to ${riskRule.recipient}: ${delayReason}`,
+            actor: "Automation",
+            recipient: riskRule.recipient,
+          });
+          alertEntry = {
+            id: createEntryId("alrt"),
+            timestamp: now,
+            jobId: target.id,
+            equipmentName: target.equipmentName,
+            ruleId: firedRuleId,
+            ruleName: riskRule.name,
+            message: `Job marked At Risk in ${target.stage} — ${delayReason}`,
+            recipient: riskRule.recipient,
+            severity: "warning",
+            acknowledged: false,
+          };
+        }
+      }
+
+      newActivities.push({
+        id: createEntryId("act"),
+        timestamp: now,
+        type: "status",
+        message: statusMsg,
+        actor: target.supervisor,
+      });
+
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === jobId
+            ? {
+                ...j,
+                status,
+                delayReason: status === "On Track" ? "" : delayReason,
+                activityLog: [...newActivities, ...j.activityLog],
+              }
+            : j
+        )
+      );
+
+      if (alertEntry) {
+        setAlerts((prev) => [alertEntry, ...prev]);
+      }
+      if (firedRuleId) {
+        setRules((prev) =>
+          prev.map((r) =>
+            r.id === firedRuleId
+              ? { ...r, triggerCount: r.triggerCount + 1 }
+              : r
+          )
+        );
+      }
+
+      pushToast(
+        `${target.id} marked ${status}`,
+        alertEntry
+          ? `Alert sent to ${alertEntry.recipient}`
+          : status === "On Track"
+            ? "Delay hold cleared"
+            : delayReason,
+        status === "Delayed"
+          ? "error"
+          : status === "At Risk"
+            ? "warning"
+            : "success"
+      );
+    },
+    [jobs, rules, pushToast]
+  );
+
+  const handleFlagMaterialDelay = useCallback(
+    (jobId: string, reason: string) => {
+      const target = jobs.find((j) => j.id === jobId);
+      if (!target) return;
+
+      const now = new Date().toISOString();
+      const matRule = rules.find((r) => r.id === "rule-material-shortage");
+      const shouldAlert = !matRule || matRule.enabled;
+      const recipient = matRule?.recipient ?? "Procurement Team";
+
+      const newActivities: ActivityEntry[] = [];
+      if (shouldAlert) {
+        newActivities.push({
+          id: createEntryId("act"),
+          timestamp: now,
+          type: "alert",
+          message: `Material delay flagged — Escalated to ${recipient}: ${reason}`,
+          actor: "Automation",
+          recipient,
+        });
+      }
+      newActivities.push({
+        id: createEntryId("act"),
+        timestamp: now,
+        type: "status",
+        message: `Shop floor flagged material delay: ${reason}`,
+        actor: target.supervisor,
+      });
+
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === jobId
+            ? {
+                ...j,
+                status: "Delayed",
+                delayReason: reason,
+                activityLog: [...newActivities, ...j.activityLog],
+              }
+            : j
+        )
+      );
+
+      if (shouldAlert) {
+        if (matRule) {
+          setRules((prev) =>
+            prev.map((r) =>
+              r.id === matRule.id
+                ? { ...r, triggerCount: r.triggerCount + 1 }
+                : r
+            )
+          );
+        }
+        setAlerts((prev) => [
+          {
+            id: createEntryId("alrt"),
+            timestamp: now,
+            jobId: target.id,
+            equipmentName: target.equipmentName,
+            ruleId: matRule?.id,
+            ruleName:
+              matRule?.name ?? "Escalate material shortage flag to Procurement",
+            message: `Material delay flagged on floor — ${reason}`,
+            recipient,
+            severity: "critical",
+            acknowledged: false,
+          },
+          ...prev,
+        ]);
+      }
+
+      pushToast(
+        shouldAlert
+          ? `Material delay flagged — Alert sent to ${recipient}`
+          : "Material delay flagged (Rule paused)",
+        `${target.id} · ${reason}`,
+        "error"
+      );
+    },
+    [jobs, rules, pushToast]
+  );
+
+  const handleAddNote = useCallback(
+    (jobId: string, note: string) => {
+      const target = jobs.find((j) => j.id === jobId);
+      if (!target) return;
+      const now = new Date().toISOString();
+      const entry: ActivityEntry = {
+        id: createEntryId("act"),
+        timestamp: now,
+        type: "note",
+        message: note,
+        actor: target.supervisor,
+      };
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === jobId
+            ? { ...j, activityLog: [entry, ...j.activityLog] }
+            : j
+        )
+      );
+      pushToast("Floor note added", `${target.id}`, "info");
+    },
+    [jobs, pushToast]
+  );
+
+  const handleCreateJob = useCallback(
+    (payload: NewJobPayload) => {
+      const id = getNextJobId(jobs.map((j) => j.id));
+      const now = new Date().toISOString();
+      const recipient = STAGE_RECIPIENTS[payload.stage];
+
+      const activityLog: ActivityEntry[] = [
+        {
+          id: createEntryId("act"),
+          timestamp: now,
+          type: "alert",
+          message: `New job queued in ${payload.stage} — Notification sent to ${recipient}.`,
+          actor: "Automation",
+          recipient,
+        },
+        {
+          id: createEntryId("act"),
+          timestamp: now,
+          type: "created",
+          message: `Job order ${id} created for ${payload.client} (${payload.poNumber}).`,
+          actor: "Planning Desk",
+        },
+      ];
+
+      const newJob: Job = {
+        id,
+        createdAt: now.slice(0, 10),
+        activityLog,
+        ...payload,
+      };
+
+      setJobs((prev) => [newJob, ...prev]);
+      setAlerts((prev) => [
+        {
+          id: createEntryId("alrt"),
+          timestamp: now,
+          jobId: id,
+          equipmentName: payload.equipmentName,
+          ruleName: `Stage handoff — ${payload.stage}`,
+          message: `New job order created in ${payload.stage} — Assigned to ${payload.supervisor}.`,
+          recipient,
+          severity: payload.status === "Delayed" ? "critical" : "info",
+          acknowledged: false,
+        },
+        ...prev,
+      ]);
+
+      setIsNewJobOpen(false);
+      pushToast(
+        `${id} created`,
+        `Queued in ${payload.stage} — Alert sent to ${recipient}`,
+        "success"
+      );
+    },
+    [jobs, pushToast]
+  );
+
+  const handleToggleRule = useCallback(
+    (ruleId: string) => {
+      const rule = rules.find((r) => r.id === ruleId);
+      if (!rule) return;
+      const nextEnabled = !rule.enabled;
+      setRules((prev) =>
+        prev.map((r) =>
+          r.id === ruleId ? { ...r, enabled: nextEnabled } : r
+        )
+      );
+      pushToast(
+        nextEnabled ? "Notification rule enabled" : "Notification rule paused",
+        rule.name,
+        nextEnabled ? "success" : "info"
+      );
+    },
+    [rules, pushToast]
+  );
+
+  const handleAcknowledgeAlert = useCallback((alertId: string) => {
+    setAlerts((prev) =>
+      prev.map((a) => (a.id === alertId ? { ...a, acknowledged: true } : a))
+    );
+  }, []);
+
+  const handleAcknowledgeAll = useCallback(() => {
+    setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })));
+    pushToast("All alerts marked reviewed", undefined, "success");
+  }, [pushToast]);
+
+  return (
+    <div className="flex min-h-screen bg-slate-50 text-slate-900">
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        collapsed={isSidebarCollapsed}
+        onToggleCollapse={() => setIsSidebarCollapsed((prev) => !prev)}
+        unacknowledgedCount={unacknowledgedCount}
+        activeJobCount={activeJobCount}
+        delayedCount={delayedCount}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <Header
+          activeTab={activeTab}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          stageFilter={stageFilter}
+          onStageFilterChange={setStageFilter}
+          onNewJobClick={() => setIsNewJobOpen(true)}
+        />
+
+        <main className="flex-1 p-4 pb-24 sm:p-6 md:pb-8">
+          {activeTab === "overview" && (
+            <OverviewTab
+              allJobs={jobs}
+              filteredJobs={filteredJobs}
+              hasActiveGlobalFilter={hasActiveGlobalFilter}
+              onClearGlobalFilters={clearGlobalFilters}
+              onSelectJob={setSelectedJobId}
+            />
+          )}
+
+          {activeTab === "board" && (
+            <LiveBoardTab
+              jobs={filteredJobs}
+              stageFilter={stageFilter}
+              hasActiveFilter={hasActiveGlobalFilter}
+              onClearFilters={clearGlobalFilters}
+              onSelectJob={setSelectedJobId}
+              onMoveJob={handleMoveJob}
+            />
+          )}
+
+          {activeTab === "alerts" && (
+            <AlertsRulesTab
+              rules={rules}
+              alerts={alerts}
+              searchQuery={searchQuery}
+              onToggleRule={handleToggleRule}
+              onAcknowledgeAlert={handleAcknowledgeAlert}
+              onAcknowledgeAll={handleAcknowledgeAll}
+              onSelectJob={setSelectedJobId}
+            />
+          )}
+
+          {activeTab === "shop-floor" && (
+            <ShopFloorTab
+              jobs={filteredJobs}
+              onSelectJob={setSelectedJobId}
+              onMoveJob={handleMoveJob}
+              onFlagMaterialDelay={handleFlagMaterialDelay}
+            />
+          )}
+        </main>
+      </div>
+
+      <JobDetailDrawer
+        job={selectedJob}
+        onClose={() => setSelectedJobId(null)}
+        onMoveJob={handleMoveJob}
+        onUpdateStatus={handleUpdateStatus}
+        onAddNote={handleAddNote}
+      />
+
+      <NewJobModal
+        open={isNewJobOpen}
+        nextJobId={nextJobId}
+        onClose={() => setIsNewJobOpen(false)}
+        onCreate={handleCreateJob}
+      />
+
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
