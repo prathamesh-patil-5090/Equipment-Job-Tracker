@@ -1,7 +1,15 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { INITIAL_ALERTS, INITIAL_JOBS, INITIAL_RULES } from "@/data/seed";
+import {
+  acknowledgeAlert,
+  acknowledgeAllAlerts,
+  createAlert,
+  createJob,
+  fetchBootstrap,
+  updateJob,
+  updateRule,
+} from "@/lib/api-client";
 import { createEntryId, getNextJobId } from "@/lib/format";
 import {
   ActivityEntry,
@@ -25,10 +33,12 @@ import { Sidebar } from "./Sidebar";
 import { ToastContainer } from "./ToastContainer";
 
 export function JobTrackerApp() {
-  const [jobs, setJobs] = useState<Job[]>(INITIAL_JOBS);
-  const [rules, setRules] = useState<NotificationRule[]>(INITIAL_RULES);
-  const [alerts, setAlerts] = useState<AlertLogEntry[]>(INITIAL_ALERTS);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [rules, setRules] = useState<NotificationRule[]>([]);
+  const [alerts, setAlerts] = useState<AlertLogEntry[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
@@ -48,6 +58,34 @@ export function JobTrackerApp() {
       timers.clear();
     };
   }, []);
+
+  const reloadFromDb = useCallback(async () => {
+    const data = await fetchBootstrap();
+    setJobs(data.jobs);
+    setRules(data.rules);
+    setAlerts(data.alerts);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    reloadFromDb()
+      .then(() => {
+        if (!cancelled) setLoadError(null);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setLoadError(
+            error instanceof Error ? error.message : "Failed to load data"
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadFromDb]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -121,6 +159,26 @@ export function JobTrackerApp() {
     setStageFilter("ALL");
   }, []);
 
+  const persist = useCallback(
+    async (work: () => Promise<unknown>, failTitle: string) => {
+      try {
+        await work();
+      } catch (error) {
+        pushToast(
+          failTitle,
+          error instanceof Error ? error.message : "Could not save to MongoDB",
+          "error"
+        );
+        try {
+          await reloadFromDb();
+        } catch {
+          // Keep the local error toast if reload also fails.
+        }
+      }
+    },
+    [pushToast, reloadFromDb]
+  );
+
   const handleMoveJob = useCallback(
     (jobId: string, nextStage: JobStage) => {
       const target = jobs.find((j) => j.id === jobId);
@@ -173,19 +231,32 @@ export function JobTrackerApp() {
         actor: target.supervisor,
       });
 
+      const updatedJob: Job = {
+        ...target,
+        stage: nextStage,
+        status: nextStage === "Dispatched" ? "On Track" : target.status,
+        delayReason: nextStage === "Dispatched" ? "" : target.delayReason,
+        activityLog: [...newActivities, ...target.activityLog],
+      };
+
       setJobs((prev) =>
-        prev.map((j) =>
-          j.id === jobId
-            ? {
-                ...j,
-                stage: nextStage,
-                status: nextStage === "Dispatched" ? "On Track" : j.status,
-                delayReason: nextStage === "Dispatched" ? "" : j.delayReason,
-                activityLog: [...newActivities, ...j.activityLog],
-              }
-            : j
-        )
+        prev.map((j) => (j.id === jobId ? updatedJob : j))
       );
+
+      const alertEntry: AlertLogEntry | null = shouldFireRuleAlert
+        ? {
+            id: createEntryId("alrt"),
+            timestamp: now,
+            jobId: target.id,
+            equipmentName: target.equipmentName,
+            ruleId: matchedRuleId,
+            ruleName,
+            message: alertMessage,
+            recipient,
+            severity,
+            acknowledged: false,
+          }
+        : null;
 
       if (shouldFireRuleAlert) {
         if (matchedRuleId) {
@@ -197,21 +268,9 @@ export function JobTrackerApp() {
             )
           );
         }
-        setAlerts((prev) => [
-          {
-            id: createEntryId("alrt"),
-            timestamp: now,
-            jobId: target.id,
-            equipmentName: target.equipmentName,
-            ruleId: matchedRuleId,
-            ruleName,
-            message: alertMessage,
-            recipient,
-            severity,
-            acknowledged: false,
-          },
-          ...prev,
-        ]);
+        if (alertEntry) {
+          setAlerts((prev) => [alertEntry, ...prev]);
+        }
         pushToast(
           alertMessage,
           `${target.id} · ${target.equipmentName}`,
@@ -225,8 +284,23 @@ export function JobTrackerApp() {
           "info"
         );
       }
+
+      void persist(async () => {
+        await updateJob(jobId, updatedJob);
+        if (alertEntry) {
+          await createAlert(alertEntry);
+          if (matchedRuleId) {
+            const rule = rules.find((r) => r.id === matchedRuleId);
+            if (rule) {
+              await updateRule(matchedRuleId, {
+                triggerCount: rule.triggerCount + 1,
+              });
+            }
+          }
+        }
+      }, "Could not save stage change");
     },
-    [jobs, rules, pushToast]
+    [jobs, rules, pushToast, persist]
   );
 
   const handleUpdateStatus = useCallback(
@@ -306,17 +380,15 @@ export function JobTrackerApp() {
         actor: target.supervisor,
       });
 
+      const updatedJob: Job = {
+        ...target,
+        status,
+        delayReason: status === "On Track" ? "" : delayReason,
+        activityLog: [...newActivities, ...target.activityLog],
+      };
+
       setJobs((prev) =>
-        prev.map((j) =>
-          j.id === jobId
-            ? {
-                ...j,
-                status,
-                delayReason: status === "On Track" ? "" : delayReason,
-                activityLog: [...newActivities, ...j.activityLog],
-              }
-            : j
-        )
+        prev.map((j) => (j.id === jobId ? updatedJob : j))
       );
 
       if (alertEntry) {
@@ -345,8 +417,23 @@ export function JobTrackerApp() {
             ? "warning"
             : "success"
       );
+
+      const savedAlert = alertEntry;
+      const savedRuleId = firedRuleId;
+      void persist(async () => {
+        await updateJob(jobId, updatedJob);
+        if (savedAlert) await createAlert(savedAlert);
+        if (savedRuleId) {
+          const rule = rules.find((r) => r.id === savedRuleId);
+          if (rule) {
+            await updateRule(savedRuleId, {
+              triggerCount: rule.triggerCount + 1,
+            });
+          }
+        }
+      }, "Could not save status change");
     },
-    [jobs, rules, pushToast]
+    [jobs, rules, pushToast, persist]
   );
 
   const handleFlagMaterialDelay = useCallback(
@@ -378,31 +465,19 @@ export function JobTrackerApp() {
         actor: target.supervisor,
       });
 
+      const updatedJob: Job = {
+        ...target,
+        status: "Delayed",
+        delayReason: reason,
+        activityLog: [...newActivities, ...target.activityLog],
+      };
+
       setJobs((prev) =>
-        prev.map((j) =>
-          j.id === jobId
-            ? {
-                ...j,
-                status: "Delayed",
-                delayReason: reason,
-                activityLog: [...newActivities, ...j.activityLog],
-              }
-            : j
-        )
+        prev.map((j) => (j.id === jobId ? updatedJob : j))
       );
 
-      if (shouldAlert) {
-        if (matRule) {
-          setRules((prev) =>
-            prev.map((r) =>
-              r.id === matRule.id
-                ? { ...r, triggerCount: r.triggerCount + 1 }
-                : r
-            )
-          );
-        }
-        setAlerts((prev) => [
-          {
+      const alertEntry: AlertLogEntry | null = shouldAlert
+        ? {
             id: createEntryId("alrt"),
             timestamp: now,
             jobId: target.id,
@@ -414,9 +489,22 @@ export function JobTrackerApp() {
             recipient,
             severity: "critical",
             acknowledged: false,
-          },
-          ...prev,
-        ]);
+          }
+        : null;
+
+      if (shouldAlert) {
+        if (matRule) {
+          setRules((prev) =>
+            prev.map((r) =>
+              r.id === matRule.id
+                ? { ...r, triggerCount: r.triggerCount + 1 }
+                : r
+            )
+          );
+        }
+        if (alertEntry) {
+          setAlerts((prev) => [alertEntry, ...prev]);
+        }
       }
 
       pushToast(
@@ -426,8 +514,18 @@ export function JobTrackerApp() {
         `${target.id} · ${reason}`,
         "error"
       );
+
+      void persist(async () => {
+        await updateJob(jobId, updatedJob);
+        if (alertEntry) await createAlert(alertEntry);
+        if (shouldAlert && matRule) {
+          await updateRule(matRule.id, {
+            triggerCount: matRule.triggerCount + 1,
+          });
+        }
+      }, "Could not save material delay");
     },
-    [jobs, rules, pushToast]
+    [jobs, rules, pushToast, persist]
   );
 
   const handleAddNote = useCallback(
@@ -442,16 +540,20 @@ export function JobTrackerApp() {
         message: note,
         actor: target.supervisor,
       };
+      const updatedJob: Job = {
+        ...target,
+        activityLog: [entry, ...target.activityLog],
+      };
       setJobs((prev) =>
-        prev.map((j) =>
-          j.id === jobId
-            ? { ...j, activityLog: [entry, ...j.activityLog] }
-            : j
-        )
+        prev.map((j) => (j.id === jobId ? updatedJob : j))
       );
       pushToast("Floor note added", `${target.id}`, "info");
+      void persist(
+        () => updateJob(jobId, { activityLog: updatedJob.activityLog }),
+        "Could not save floor note"
+      );
     },
-    [jobs, pushToast]
+    [jobs, pushToast, persist]
   );
 
   const handleCreateJob = useCallback(
@@ -485,21 +587,20 @@ export function JobTrackerApp() {
         ...payload,
       };
 
+      const alertEntry: AlertLogEntry = {
+        id: createEntryId("alrt"),
+        timestamp: now,
+        jobId: id,
+        equipmentName: payload.equipmentName,
+        ruleName: `Stage handoff — ${payload.stage}`,
+        message: `New job order created in ${payload.stage} — Assigned to ${payload.supervisor}.`,
+        recipient,
+        severity: payload.status === "Delayed" ? "critical" : "info",
+        acknowledged: false,
+      };
+
       setJobs((prev) => [newJob, ...prev]);
-      setAlerts((prev) => [
-        {
-          id: createEntryId("alrt"),
-          timestamp: now,
-          jobId: id,
-          equipmentName: payload.equipmentName,
-          ruleName: `Stage handoff — ${payload.stage}`,
-          message: `New job order created in ${payload.stage} — Assigned to ${payload.supervisor}.`,
-          recipient,
-          severity: payload.status === "Delayed" ? "critical" : "info",
-          acknowledged: false,
-        },
-        ...prev,
-      ]);
+      setAlerts((prev) => [alertEntry, ...prev]);
 
       setIsNewJobOpen(false);
       pushToast(
@@ -507,8 +608,13 @@ export function JobTrackerApp() {
         `Queued in ${payload.stage} — Alert sent to ${recipient}`,
         "success"
       );
+
+      void persist(async () => {
+        await createJob(newJob);
+        await createAlert(alertEntry);
+      }, "Could not save new job");
     },
-    [jobs, pushToast]
+    [jobs, pushToast, persist]
   );
 
   const handleToggleRule = useCallback(
@@ -526,20 +632,32 @@ export function JobTrackerApp() {
         rule.name,
         nextEnabled ? "success" : "info"
       );
+      void persist(
+        () => updateRule(ruleId, { enabled: nextEnabled }),
+        "Could not save rule change"
+      );
     },
-    [rules, pushToast]
+    [rules, pushToast, persist]
   );
 
-  const handleAcknowledgeAlert = useCallback((alertId: string) => {
-    setAlerts((prev) =>
-      prev.map((a) => (a.id === alertId ? { ...a, acknowledged: true } : a))
-    );
-  }, []);
+  const handleAcknowledgeAlert = useCallback(
+    (alertId: string) => {
+      setAlerts((prev) =>
+        prev.map((a) => (a.id === alertId ? { ...a, acknowledged: true } : a))
+      );
+      void persist(
+        () => acknowledgeAlert(alertId),
+        "Could not acknowledge alert"
+      );
+    },
+    [persist]
+  );
 
   const handleAcknowledgeAll = useCallback(() => {
     setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })));
     pushToast("All alerts marked reviewed", undefined, "success");
-  }, [pushToast]);
+    void persist(() => acknowledgeAllAlerts(), "Could not acknowledge alerts");
+  }, [pushToast, persist]);
 
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900">
@@ -564,7 +682,19 @@ export function JobTrackerApp() {
         />
 
         <main className="flex-1 p-4 pb-24 sm:p-6 md:pb-8">
-          {activeTab === "overview" && (
+          {isLoading && (
+            <div className="rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-600">
+              Loading jobs, rules, and alerts from MongoDB…
+            </div>
+          )}
+
+          {!isLoading && loadError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 p-8 text-sm text-rose-800">
+              Could not load tracker data: {loadError}
+            </div>
+          )}
+
+          {!isLoading && !loadError && activeTab === "overview" && (
             <OverviewTab
               allJobs={jobs}
               filteredJobs={filteredJobs}
@@ -574,7 +704,7 @@ export function JobTrackerApp() {
             />
           )}
 
-          {activeTab === "board" && (
+          {!isLoading && !loadError && activeTab === "board" && (
             <LiveBoardTab
               jobs={filteredJobs}
               stageFilter={stageFilter}
@@ -585,7 +715,7 @@ export function JobTrackerApp() {
             />
           )}
 
-          {activeTab === "alerts" && (
+          {!isLoading && !loadError && activeTab === "alerts" && (
             <AlertsRulesTab
               rules={rules}
               alerts={alerts}
@@ -597,7 +727,7 @@ export function JobTrackerApp() {
             />
           )}
 
-          {activeTab === "shop-floor" && (
+          {!isLoading && !loadError && activeTab === "shop-floor" && (
             <ShopFloorTab
               jobs={filteredJobs}
               onSelectJob={setSelectedJobId}
